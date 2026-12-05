@@ -12,6 +12,8 @@ const INDEX = path.join(__dirname, 'public', 'index.html');
 
 const useBlob = Boolean(process.env.BLOB_READ_WRITE_TOKEN || process.env.BLOB_STORE_ID);
 const blob = useBlob ? require('@vercel/blob') : null;
+const isConflict = e => useBlob && (e?.constructor?.name === 'BlobPreconditionFailedError' || /precondition|etag|conflict/i.test(e?.message || ''));
+const conflictDelay = attempt => new Promise(resolve => setTimeout(resolve, Math.min(1200, 80 * 2 ** attempt) + Math.random() * 120));
 const roomPath = code => 'rooms/' + code + '.json';
 async function readRoom(code) {
   if (!/^[A-Z0-9]{5}$/.test(code)) return null;
@@ -278,12 +280,24 @@ const server = http.createServer(async (req, res) => {
       const { name } = await readBody(req);
       const n = cleanName(name);
       if (!n) return json(res, 400, { error: 'Enter your name' });
-      if (room.players.some((p) => p.name.toLowerCase() === n.toLowerCase()))
-        return json(res, 400, { error: 'That name is taken at this table' });
-      const p = addPlayer(room, n);
-      addLog(room, 'join', `${n} joined with ${fmt(START_MONEY)}`);
-      await writeRoom(room, record.etag);
-      return json(res, 200, { code: room.code, playerId: p.id, token: p.token, state: publicState(room) });
+      let current = record;
+      for (let attempt = 0; attempt < 8; attempt++) {
+        if (!current) return json(res, 404, { error: 'Room not found' });
+        room = current.room;
+        if (room.players.some(p => p.name.toLowerCase() === n.toLowerCase()))
+          return json(res, 400, { error: 'That name is taken at this table' });
+        const p = addPlayer(room, n);
+        addLog(room, 'join', n + ' joined with ' + fmt(START_MONEY));
+        try {
+          await writeRoom(room, current.etag);
+          return json(res, 200, { code: room.code, playerId: p.id, token: p.token, state: publicState(room) });
+        } catch (e) {
+          if (!isConflict(e)) throw e;
+          await conflictDelay(attempt);
+          current = await readRoom(room.code);
+        }
+      }
+      return json(res, 409, { error: 'Table is busy — please try joining again' });
     }
 
     if (req.method === 'GET' && parts[3] === 'stream') {
@@ -305,7 +319,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && parts[3] === 'action') {
       const body = await readBody(req);
       let current = record;
-      for (let attempt = 0; attempt < 4; attempt++) {
+      for (let attempt = 0; attempt < 8; attempt++) {
         if (!current) return json(res, 404, { error: 'Room not found' });
         room = current.room;
         const me = room.players.find(p => p.token === body.token);
@@ -316,7 +330,8 @@ const server = http.createServer(async (req, res) => {
           await writeRoom(room, current.etag);
           return json(res, 200, { ok: true, state: publicState(room) });
         } catch (e) {
-          if (!useBlob || !(e instanceof blob.BlobPreconditionFailedError || /precondition|etag|conflict/i.test(e.message || ''))) throw e;
+          if (!isConflict(e)) throw e;
+          await conflictDelay(attempt);
           current = await readRoom(room.code);
         }
       }
