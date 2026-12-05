@@ -10,6 +10,27 @@ const START_MONEY = 250000;
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'rooms.json');
 const INDEX = path.join(__dirname, 'public', 'index.html');
 
+const useBlob = Boolean(process.env.BLOB_READ_WRITE_TOKEN || process.env.BLOB_STORE_ID);
+const blob = useBlob ? require('@vercel/blob') : null;
+const roomPath = code => 'rooms/' + code + '.json';
+async function readRoom(code) {
+  if (!/^[A-Z0-9]{5}$/.test(code)) return null;
+  if (!useBlob) {
+    const room = rooms.get(code);
+    return room ? { room, etag: null } : null;
+  }
+  const result = await blob.get(roomPath(code), { access: 'private', useCache: false });
+  if (!result) return null;
+  return { room: await new Response(result.stream).json(), etag: result.blob.etag };
+}
+async function writeRoom(room, etag) {
+  room.updated = Date.now();
+  if (!useBlob) { rooms.set(room.code, room); broadcast(room); return; }
+  await blob.put(roomPath(room.code), JSON.stringify(room), {
+    access: 'private', addRandomSuffix: false, contentType: 'application/json',
+    allowOverwrite: Boolean(etag), ...(etag ? { ifMatch: etag } : {})
+  });
+}
 const rooms = new Map(); // code -> room
 const clients = new Map(); // code -> Set(res)
 
@@ -27,7 +48,7 @@ function save() {
     fs.writeFile(DATA_FILE, JSON.stringify([...rooms.values()]), () => {});
   }, 500);
 }
-load();
+if (!useBlob) load();
 
 // ---------- helpers ----------
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -217,6 +238,7 @@ function addPlayer(room, name) {
 }
 
 const server = http.createServer(async (req, res) => {
+  try {
   const url = new URL(req.url, 'http://x');
   const parts = url.pathname.split('/').filter(Boolean);
 
@@ -232,11 +254,11 @@ const server = http.createServer(async (req, res) => {
       const p = addPlayer(room, n);
       room.hostId = p.id;
       addLog(room, 'join', `${n} opened the table`);
-      rooms.set(code, room);
-      save();
+      await writeRoom(room, null);
       return json(res, 200, { code, playerId: p.id, token: p.token });
     }
-    const room = rooms.get(String(parts[2] || '').toUpperCase());
+    const record = await readRoom(String(parts[2] || '').toUpperCase());
+    const room = record?.room;
     if (!room) return json(res, 404, { error: 'Room not found' });
 
     if (req.method === 'GET' && parts.length === 3) return json(res, 200, publicState(room));
@@ -249,11 +271,12 @@ const server = http.createServer(async (req, res) => {
         return json(res, 400, { error: 'That name is taken at this table' });
       const p = addPlayer(room, n);
       addLog(room, 'join', `${n} joined with ${fmt(START_MONEY)}`);
-      broadcast(room);
+      await writeRoom(room, record.etag);
       return json(res, 200, { code: room.code, playerId: p.id, token: p.token });
     }
 
     if (req.method === 'GET' && parts[3] === 'stream') {
+      if (useBlob) return json(res, 410, { error: 'Use the room state endpoint' });
       res.writeHead(200, {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-store',
@@ -277,7 +300,7 @@ const server = http.createServer(async (req, res) => {
       } catch (e) {
         return json(res, 400, { error: String(e) });
       }
-      broadcast(room);
+      await writeRoom(room, record.etag);
       return json(res, 200, { ok: true });
     }
     return json(res, 404, { error: 'Not found' });
@@ -289,10 +312,16 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
     res.end(data);
   });
+  } catch (err) {
+    console.error('Room request failed:', err?.name || 'Error');
+    if (!res.headersSent) json(res, err?.name === 'BlobPreconditionFailedError' ? 409 : 503,
+      { error: err?.name === 'BlobPreconditionFailedError' ? 'Room changed — please try again' : 'Room service temporarily unavailable' });
+    else res.end();
+  }
 });
 
 // Drop rooms idle for 3 days
-setInterval(() => {
+if (!useBlob) setInterval(() => {
   const cutoff = Date.now() - 3 * 864e5;
   for (const [code, r] of rooms) if (r.updated < cutoff && !(clients.get(code)?.size)) rooms.delete(code);
   save();

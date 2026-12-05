@@ -247,7 +247,7 @@
   async function api(path, body) {
     const r = await fetch('/api/rooms' + path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(j.error || 'Something went wrong');
+    if (!r.ok) { const e = new Error(j.error || 'Something went wrong'); e.status = r.status; throw e; }
     return j;
   }
   async function action(type, extra = {}) {
@@ -262,23 +262,36 @@
   // ---------- routing ----------
   function route() {
     const m = location.pathname.match(/^\/r\/([A-Za-z0-9]{4,8})/);
-    if (!m) { show('home'); return; }
+    if (!m) { if (es) es.cancelled = true; code = null; show('home'); return; }
     code = m[1].toUpperCase();
     try { me = JSON.parse(localStorage.getItem(key(code)) || 'null'); } catch (_) { me = null; }
     connect();
   }
 
   function connect() {
-    if (es) es.close();
-    let opened = false;
-    es = new EventSource('/api/rooms/' + code + '/stream');
-    es.onmessage = (ev) => { opened = true; $('#conn').classList.add('hidden'); onState(JSON.parse(ev.data)); };
-    es.onerror = async () => {
-      if (!opened || es.readyState === 2) {
-        try { await api('/' + code); } catch (e) { es.close(); show('missing'); $('#bar').classList.add('hidden'); return; }
+    if (es) es.cancelled = true;
+    const session = es = { cancelled: false };
+    const roomCode = code;
+    async function poll() {
+      if (session.cancelled) return;
+      try {
+        const next = await api('/' + roomCode);
+        if (session.cancelled) return;
+        $('#conn').classList.add('hidden');
+        onState(next);
+      } catch (e) {
+        if (session.cancelled) return;
+        if (e.status === 404) {
+          show('missing');
+          $('#bar').classList.add('hidden');
+          session.cancelled = true;
+          return;
+        }
+        $('#conn').classList.remove('hidden');
       }
-      $('#conn').classList.remove('hidden');
-    };
+      if (!session.cancelled) setTimeout(poll, 2500);
+    }
+    poll();
   }
 
   function onState(s) {
@@ -532,7 +545,7 @@
   };
 
   window.addEventListener('popstate', route);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && code && es && es.readyState === 2) connect(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && code) connect(); });
   route();
 })();
 </script>
