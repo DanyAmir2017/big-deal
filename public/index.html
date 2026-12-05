@@ -161,7 +161,7 @@
       <li>Everyone starts with <b>250,000</b>.</li>
       <li>Each deal, the <b>dealer's money ×2</b> automatically.</li>
       <li>Pay each other freely as you argue over the cards.</li>
-      <li><b>Showdown</b> when two can't agree: winner <b>×2</b>, loser <b>÷4</b>.</li>
+      <li><b>Showdown</b> when two can't agree: one or more winners <b>×2</b>, one loser <b>÷4</b>.</li>
       <li>Balances are saved at the end of every round.</li>
     </ul>
   </div>
@@ -446,7 +446,7 @@
   function pickList(ids, selected, onPick, extraClass = '') {
     return el('div', { class: 'pick ' + extraClass }, ids.map(id => {
       const p = player(id);
-      return el('button', { class: id === selected ? 'on' : '', onclick: () => onPick(id) }, p.name, el('small', { class: 'num' }, fmt(p.money)));
+      return el('button', { class: (selected instanceof Set ? selected.has(id) : id === selected) ? 'on' : '', onclick: () => onPick(id) }, p.name, el('small', { class: 'num' }, fmt(p.money)));
     }));
   }
   function amountInput(onChange) {
@@ -515,20 +515,23 @@
 
   // Showdown
   $('#sdBtn').onclick = () => {
-    let w = null, l = null;
+    const winners = new Set();
+    let loser = null;
     const render = (b) => {
       const ids = state.players.map(p => p.id);
+      for (const id of winners) if (!ids.includes(id)) winners.delete(id);
+      if (!ids.includes(loser)) loser = null;
       b.replaceChildren(
         el('h3', {}, 'Showdown'),
-        el('p', { class: 'sub' }, "Two players couldn't agree and showed cards. Winner ×2, loser ÷4."),
-        el('div', { class: 'lbl' }, 'Winner ×2'),
-        pickList(ids, w, (id) => { w = id; if (l === id) l = null; render(b); }),
-        el('div', { class: 'lbl' }, 'Loser ÷4'),
-        pickList(ids.filter(id => id !== w), l, (id) => { l = id; render(b); }, 'lose'),
-        w && l ? el('div', { class: 'preview' },
-          el('div', { class: 'row' }, el('span', {}, player(w).name), el('span', { class: 'num' }, fmt(player(w).money) + ' → ', el('span', { class: 'up' }, fmt(player(w).money * 2)))),
-          el('div', { class: 'row' }, el('span', {}, player(l).name), el('span', { class: 'num' }, fmt(player(l).money) + ' → ', el('span', { class: 'down' }, fmt(Math.round(player(l).money / 4)))))) : null,
-        el('button', { class: 'btn gold', disabled: !(w && l), onclick: () => action('showdown', { winnerId: w, loserId: l }) }, 'Confirm showdown'));
+        el('p', { class: 'sub' }, 'Choose one or more winners to double their balances, and exactly one loser to divide their balance by four.'),
+        el('div', { class: 'lbl' }, 'Winners ×2 — select multiple'),
+        pickList(ids.filter(id => id !== loser), winners, id => { if (winners.has(id)) winners.delete(id); else winners.add(id); render(b); }),
+        el('div', { class: 'lbl' }, 'Loser ÷4 — select one'),
+        pickList(ids.filter(id => !winners.has(id)), loser, id => { loser = loser === id ? null : id; render(b); }, 'lose'),
+        winners.size && loser ? el('div', { class: 'preview' },
+          [...winners].map(id => el('div', { class: 'row' }, el('span', {}, player(id).name), el('span', { class: 'num' }, fmt(player(id).money) + ' → ', el('span', { class: 'up' }, fmt(player(id).money * 2))))),
+          el('div', { class: 'row' }, el('span', {}, player(loser).name), el('span', { class: 'num' }, fmt(player(loser).money) + ' → ', el('span', { class: 'down' }, fmt(Math.round(player(loser).money / 4)))))) : null,
+        el('button', { class: 'btn gold', disabled: !(winners.size && loser), onclick: () => action('showdown', { winnerIds: [...winners], loserId: loser }) }, 'Confirm showdown'));
     };
     openSheet(render);
   };

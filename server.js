@@ -181,14 +181,20 @@ function act(room, me, body) {
       return;
     }
     case 'showdown': {
-      const w = find(body.winnerId);
+      const ids = Array.isArray(body.winnerIds) ? [...new Set(body.winnerIds)] : [body.winnerId];
+      const winners = ids.map(find);
       const l = find(body.loserId);
-      if (!w || !l || w.id === l.id) throw 'Pick a winner and a loser';
+      if (!l || !winners.length || winners.some(w => !w || w.id === l.id))
+        throw 'Pick at least one winner and exactly one loser';
       snapshotForUndo(room);
-      const wb = w.money, lb = l.money;
-      w.money = wb * 2;
+      const changes = winners.map(w => {
+        const before = w.money;
+        w.money = before * 2;
+        return w.name + ' ' + fmt(before) + ' → ' + fmt(w.money);
+      });
+      const lb = l.money;
       l.money = Math.round(lb / 4);
-      addLog(room, 'showdown', `Showdown: ${w.name} beat ${l.name} — ${w.name} ${fmt(wb)} → ${fmt(w.money)}, ${l.name} ${fmt(lb)} → ${fmt(l.money)}`, me);
+      addLog(room, 'showdown', 'Showdown: ' + winners.map(w => w.name).join(', ') + ' beat ' + l.name + ' — ' + [...changes, l.name + ' ' + fmt(lb) + ' → ' + fmt(l.money)].join(', '), me);
       return;
     }
     case 'endRound': {
