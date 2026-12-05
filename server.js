@@ -1,0 +1,301 @@
+// Big Deal — live shared money tracker for a dealer-doubles card game.
+// Zero dependencies: plain Node.js (18+). Run: node server.js
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const PORT = process.env.PORT || 3000;
+const START_MONEY = 250000;
+const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'rooms.json');
+const INDEX = path.join(__dirname, 'public', 'index.html');
+
+const rooms = new Map(); // code -> room
+const clients = new Map(); // code -> Set(res)
+
+// ---------- persistence (survives restarts when the host keeps the disk) ----------
+function load() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+    for (const r of raw) rooms.set(r.code, r);
+  } catch (_) {}
+}
+let saveTimer = null;
+function save() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    fs.writeFile(DATA_FILE, JSON.stringify([...rooms.values()]), () => {});
+  }, 500);
+}
+load();
+
+// ---------- helpers ----------
+const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+function newCode() {
+  let s;
+  do {
+    s = '';
+    for (let i = 0; i < 5; i++) s += CODE_CHARS[crypto.randomInt(CODE_CHARS.length)];
+  } while (rooms.has(s));
+  return s;
+}
+const newId = () => crypto.randomBytes(12).toString('hex');
+const fmt = (n) => Math.round(n).toLocaleString('en-US');
+const cleanName = (n) => String(n || '').replace(/\s+/g, ' ').trim().slice(0, 20);
+
+function publicState(room) {
+  return {
+    code: room.code,
+    hostId: room.hostId,
+    round: room.round,
+    roundOpen: room.roundOpen,
+    dealerId: room.dealerId,
+    startMoney: START_MONEY,
+    players: room.players.map((p) => ({ id: p.id, name: p.name, money: p.money })),
+    log: room.log.slice(-60),
+    history: room.history,
+    canUndo: room.undo.length > 0,
+    updated: room.updated,
+  };
+}
+
+function broadcast(room) {
+  room.updated = Date.now();
+  save();
+  const set = clients.get(room.code);
+  if (!set) return;
+  const msg = `data: ${JSON.stringify(publicState(room))}\n\n`;
+  for (const res of set) res.write(msg);
+}
+
+function addLog(room, kind, text, by) {
+  room.log.push({ t: Date.now(), kind, text, by: by ? by.name : null });
+  if (room.log.length > 300) room.log.splice(0, room.log.length - 300);
+}
+
+function snapshotForUndo(room) {
+  room.undo.push(
+    JSON.stringify({
+      money: room.players.map((p) => [p.id, p.money]),
+      dealerId: room.dealerId,
+      round: room.round,
+      roundOpen: room.roundOpen,
+      historyLen: room.history.length,
+    })
+  );
+  if (room.undo.length > 50) room.undo.shift();
+}
+
+function closeRound(room) {
+  if (!room.roundOpen) return;
+  const dealer = room.players.find((p) => p.id === room.dealerId);
+  room.history.push({
+    round: room.round,
+    dealer: dealer ? dealer.name : '—',
+    balances: Object.fromEntries(room.players.map((p) => [p.id, p.money])),
+    names: Object.fromEntries(room.players.map((p) => [p.id, p.name])),
+    t: Date.now(),
+  });
+  room.roundOpen = false;
+}
+
+// ---------- game actions ----------
+function act(room, me, body) {
+  const find = (id) => room.players.find((p) => p.id === id);
+  const isHost = me.id === room.hostId;
+  switch (body.type) {
+    case 'deal': {
+      const dealer = find(body.dealerId);
+      if (!dealer) throw 'Pick a dealer';
+      snapshotForUndo(room);
+      closeRound(room);
+      room.round += 1;
+      room.roundOpen = true;
+      room.dealerId = dealer.id;
+      const before = dealer.money;
+      dealer.money = before * 2;
+      addLog(room, 'deal', `Round ${room.round}: ${dealer.name} deals — ${fmt(before)} ×2 = ${fmt(dealer.money)}`, me);
+      return;
+    }
+    case 'pay': {
+      const to = find(body.toId);
+      const amount = Math.floor(Number(body.amount));
+      if (!to || to.id === me.id) throw 'Pick who to pay';
+      if (!Number.isFinite(amount) || amount <= 0) throw 'Enter an amount';
+      if (amount > me.money) throw `You only have ${fmt(me.money)}`;
+      snapshotForUndo(room);
+      me.money -= amount;
+      to.money += amount;
+      addLog(room, 'pay', `${me.name} paid ${to.name} ${fmt(amount)}`, me);
+      return;
+    }
+    case 'showdown': {
+      const w = find(body.winnerId);
+      const l = find(body.loserId);
+      if (!w || !l || w.id === l.id) throw 'Pick a winner and a loser';
+      snapshotForUndo(room);
+      const wb = w.money, lb = l.money;
+      w.money = wb * 2;
+      l.money = Math.round(lb / 4);
+      addLog(room, 'showdown', `Showdown: ${w.name} beat ${l.name} — ${w.name} ${fmt(wb)} → ${fmt(w.money)}, ${l.name} ${fmt(lb)} → ${fmt(l.money)}`, me);
+      return;
+    }
+    case 'endRound': {
+      if (!room.roundOpen) throw 'No round in progress';
+      snapshotForUndo(room);
+      closeRound(room);
+      addLog(room, 'end', `Round ${room.round} saved`, me);
+      return;
+    }
+    case 'undo': {
+      if (!isHost) throw 'Only the host can undo';
+      const snap = room.undo.pop();
+      if (!snap) throw 'Nothing to undo';
+      const s = JSON.parse(snap);
+      const m = new Map(s.money);
+      for (const p of room.players) if (m.has(p.id)) p.money = m.get(p.id);
+      room.dealerId = s.dealerId;
+      room.round = s.round;
+      room.roundOpen = s.roundOpen;
+      room.history.length = s.historyLen;
+      addLog(room, 'undo', `${me.name} undid the last action`, me);
+      return;
+    }
+    case 'setMoney': {
+      if (!isHost) throw 'Only the host can edit balances';
+      const p = find(body.playerId);
+      const amount = Math.floor(Number(body.amount));
+      if (!p || !Number.isFinite(amount) || amount < 0) throw 'Invalid amount';
+      snapshotForUndo(room);
+      const before = p.money;
+      p.money = amount;
+      addLog(room, 'edit', `${me.name} set ${p.name}'s money ${fmt(before)} → ${fmt(amount)}`, me);
+      return;
+    }
+    case 'remove': {
+      if (!isHost) throw 'Only the host can remove players';
+      const p = find(body.playerId);
+      if (!p || p.id === room.hostId) throw 'Cannot remove';
+      room.players = room.players.filter((x) => x.id !== p.id);
+      if (room.dealerId === p.id) room.dealerId = null;
+      room.undo = [];
+      addLog(room, 'edit', `${p.name} left the table`, me);
+      return;
+    }
+    case 'reset': {
+      if (!isHost) throw 'Only the host can reset';
+      for (const p of room.players) p.money = START_MONEY;
+      room.round = 0;
+      room.roundOpen = false;
+      room.dealerId = null;
+      room.history = [];
+      room.undo = [];
+      addLog(room, 'reset', `${me.name} started a new game — everyone back to ${fmt(START_MONEY)}`, me);
+      return;
+    }
+    default:
+      throw 'Unknown action';
+  }
+}
+
+// ---------- HTTP ----------
+function json(res, status, obj) {
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(obj));
+}
+function readBody(req) {
+  return new Promise((resolve) => {
+    let d = '';
+    req.on('data', (c) => { d += c; if (d.length > 1e5) req.destroy(); });
+    req.on('end', () => { try { resolve(JSON.parse(d || '{}')); } catch (_) { resolve({}); } });
+  });
+}
+function addPlayer(room, name) {
+  const p = { id: newId(), token: newId(), name, money: START_MONEY };
+  room.players.push(p);
+  return p;
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://x');
+  const parts = url.pathname.split('/').filter(Boolean);
+
+  // API
+  if (parts[0] === 'api' && parts[1] === 'rooms') {
+    // create room
+    if (req.method === 'POST' && parts.length === 2) {
+      const { name } = await readBody(req);
+      const n = cleanName(name);
+      if (!n) return json(res, 400, { error: 'Enter your name' });
+      const code = newCode();
+      const room = { code, hostId: null, players: [], round: 0, roundOpen: false, dealerId: null, log: [], history: [], undo: [], created: Date.now(), updated: Date.now() };
+      const p = addPlayer(room, n);
+      room.hostId = p.id;
+      addLog(room, 'join', `${n} opened the table`);
+      rooms.set(code, room);
+      save();
+      return json(res, 200, { code, playerId: p.id, token: p.token });
+    }
+    const room = rooms.get(String(parts[2] || '').toUpperCase());
+    if (!room) return json(res, 404, { error: 'Room not found' });
+
+    if (req.method === 'GET' && parts.length === 3) return json(res, 200, publicState(room));
+
+    if (req.method === 'POST' && parts[3] === 'join') {
+      const { name } = await readBody(req);
+      const n = cleanName(name);
+      if (!n) return json(res, 400, { error: 'Enter your name' });
+      if (room.players.some((p) => p.name.toLowerCase() === n.toLowerCase()))
+        return json(res, 400, { error: 'That name is taken at this table' });
+      const p = addPlayer(room, n);
+      addLog(room, 'join', `${n} joined with ${fmt(START_MONEY)}`);
+      broadcast(room);
+      return json(res, 200, { code: room.code, playerId: p.id, token: p.token });
+    }
+
+    if (req.method === 'GET' && parts[3] === 'stream') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-store',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.write(`retry: 2000\ndata: ${JSON.stringify(publicState(room))}\n\n`);
+      if (!clients.has(room.code)) clients.set(room.code, new Set());
+      clients.get(room.code).add(res);
+      const ping = setInterval(() => res.write(': ping\n\n'), 20000);
+      req.on('close', () => { clearInterval(ping); clients.get(room.code)?.delete(res); });
+      return;
+    }
+
+    if (req.method === 'POST' && parts[3] === 'action') {
+      const body = await readBody(req);
+      const me = room.players.find((p) => p.token === body.token);
+      if (!me) return json(res, 403, { error: 'You are not at this table — join first' });
+      try {
+        act(room, me, body);
+      } catch (e) {
+        return json(res, 400, { error: String(e) });
+      }
+      broadcast(room);
+      return json(res, 200, { ok: true });
+    }
+    return json(res, 404, { error: 'Not found' });
+  }
+
+  // Everything else serves the app (/, /r/CODE)
+  fs.readFile(INDEX, (err, data) => {
+    if (err) { res.writeHead(500); return res.end('Missing public/index.html'); }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+    res.end(data);
+  });
+});
+
+// Drop rooms idle for 3 days
+setInterval(() => {
+  const cutoff = Date.now() - 3 * 864e5;
+  for (const [code, r] of rooms) if (r.updated < cutoff && !(clients.get(code)?.size)) rooms.delete(code);
+  save();
+}, 3600e3);
+
+server.listen(PORT, () => console.log(`Big Deal running on http://localhost:${PORT}`));
