@@ -251,7 +251,7 @@
     return j;
   }
   async function action(type, extra = {}) {
-    try { await api('/' + code + '/action', { token: me.token, type, ...extra }); closeSheet(); return true; }
+    try { const result = await api('/' + code + '/action', { token: me.token, type, ...extra }); closeSheet(); if (result.state) onState(result.state); return true; }
     catch (e) { toast(e.message, true); return false; }
   }
   const show = (id) => ['home','join','missing','table'].forEach(s => $('#'+s).classList.toggle('hidden', s !== id));
@@ -295,12 +295,13 @@
   }
 
   function onState(s) {
+    if (state && state.code === s.code && state.updated > s.updated) return;
     state = s;
     if (me && !player(me.id)) { localStorage.removeItem(key(code)); me = null; }
     if (!me) { renderJoin(); show('join'); $('#bar').classList.add('hidden'); return; }
     show('table'); $('#bar').classList.remove('hidden');
     renderTable();
-    if (sheetRender) sheetRender();
+    // Do not replace open sheet controls while the player is editing.
   }
 
   // ---------- home ----------
@@ -310,7 +311,7 @@
     try {
       const r = await api('', { name });
       localStorage.setItem(key(r.code), JSON.stringify({ id: r.playerId, token: r.token }));
-      history.pushState(null, '', '/r/' + r.code); route();
+      history.pushState(null, '', '/r/' + r.code); route(); if (r.state) onState(r.state);
     } catch (e) { toast(e.message, true); }
   };
   $('#gotoBtn').onclick = () => {
@@ -337,6 +338,7 @@
       const r = await api('/' + code + '/join', { name });
       me = { id: r.playerId, token: r.token };
       localStorage.setItem(key(code), JSON.stringify(me));
+      if (r.state) onState(r.state);
       connect();
     } catch (e) { toast(e.message, true); }
   };
@@ -519,6 +521,12 @@
       const p = player(id); if (!p) return closeSheet();
       const kids = [el('h3', {}, p.name), el('p', { class: 'sub num' }, fmt(p.money))];
       if (id !== me.id) kids.push(el('button', { class: 'btn gold', onclick: () => paySheet(id) }, 'Pay ' + p.name));
+      if (id === me.id || isHost()) {
+        const nameInput = el('input', { class: 'field', maxlength: '20', autocomplete: 'nickname', placeholder: 'Your name' });
+        nameInput.value = p.name;
+        kids.push(el('div', { class: 'lbl' }, 'Change name'), nameInput,
+          el('button', { class: 'btn ghost', onclick: () => action('rename', { playerId: id, name: nameInput.value.trim() }) }, 'Save name'));
+      }
       if (isHost()) {
         const input = amountInput(() => {}); input.value = fmt(p.money);
         kids.push(el('div', { class: 'lbl' }, 'Host: correct balance'), input,

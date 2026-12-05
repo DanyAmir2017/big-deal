@@ -182,6 +182,17 @@ function act(room, me, body) {
       addLog(room, 'undo', `${me.name} undid the last action`, me);
       return;
     }
+    case 'rename': {
+      const p = find(body.playerId || me.id);
+      if (!p || (p.id !== me.id && !isHost)) throw 'You cannot rename this player';
+      const name = cleanName(body.name);
+      if (!name) throw 'Enter your name';
+      if (room.players.some(x => x.id !== p.id && x.name.toLowerCase() === name.toLowerCase())) throw 'That name is taken at this table';
+      const old = p.name;
+      p.name = name;
+      addLog(room, 'edit', old + ' changed name to ' + name, me);
+      return;
+    }
     case 'setMoney': {
       if (!isHost) throw 'Only the host can edit balances';
       const p = find(body.playerId);
@@ -255,10 +266,10 @@ const server = http.createServer(async (req, res) => {
       room.hostId = p.id;
       addLog(room, 'join', `${n} opened the table`);
       await writeRoom(room, null);
-      return json(res, 200, { code, playerId: p.id, token: p.token });
+      return json(res, 200, { code, playerId: p.id, token: p.token, state: publicState(room) });
     }
     const record = await readRoom(String(parts[2] || '').toUpperCase());
-    const room = record?.room;
+    let room = record?.room;
     if (!room) return json(res, 404, { error: 'Room not found' });
 
     if (req.method === 'GET' && parts.length === 3) return json(res, 200, publicState(room));
@@ -272,7 +283,7 @@ const server = http.createServer(async (req, res) => {
       const p = addPlayer(room, n);
       addLog(room, 'join', `${n} joined with ${fmt(START_MONEY)}`);
       await writeRoom(room, record.etag);
-      return json(res, 200, { code: room.code, playerId: p.id, token: p.token });
+      return json(res, 200, { code: room.code, playerId: p.id, token: p.token, state: publicState(room) });
     }
 
     if (req.method === 'GET' && parts[3] === 'stream') {
@@ -293,15 +304,23 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && parts[3] === 'action') {
       const body = await readBody(req);
-      const me = room.players.find((p) => p.token === body.token);
-      if (!me) return json(res, 403, { error: 'You are not at this table — join first' });
-      try {
-        act(room, me, body);
-      } catch (e) {
-        return json(res, 400, { error: String(e) });
+      let current = record;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (!current) return json(res, 404, { error: 'Room not found' });
+        room = current.room;
+        const me = room.players.find(p => p.token === body.token);
+        if (!me) return json(res, 403, { error: 'You are not at this table — join first' });
+        try { act(room, me, body); }
+        catch (e) { return json(res, 400, { error: String(e) }); }
+        try {
+          await writeRoom(room, current.etag);
+          return json(res, 200, { ok: true, state: publicState(room) });
+        } catch (e) {
+          if (!useBlob || !(e instanceof blob.BlobPreconditionFailedError || /precondition|etag|conflict/i.test(e.message || ''))) throw e;
+          current = await readRoom(room.code);
+        }
       }
-      await writeRoom(room, record.etag);
-      return json(res, 200, { ok: true });
+      return json(res, 409, { error: 'Room changed — please try again' });
     }
     return json(res, 404, { error: 'Not found' });
   }
@@ -313,7 +332,7 @@ const server = http.createServer(async (req, res) => {
     res.end(data);
   });
   } catch (err) {
-    console.error('Room request failed:', err?.name || 'Error');
+    console.error('Room request failed:', err?.constructor?.name || err?.name || 'Error', String(err?.message || '').replace(/https?:\/\/[^\s]+/g, '[url]').slice(0, 240));
     if (!res.headersSent) json(res, err?.name === 'BlobPreconditionFailedError' ? 409 : 503,
       { error: err?.name === 'BlobPreconditionFailedError' ? 'Room changed — please try again' : 'Room service temporarily unavailable' });
     else res.end();
