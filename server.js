@@ -15,24 +15,46 @@ const blob = useBlob ? require('@vercel/blob') : null;
 const isConflict = e => useBlob && (e?.constructor?.name === 'BlobPreconditionFailedError' || /precondition|etag|conflict/i.test(e?.message || ''));
 const conflictDelay = attempt => new Promise(resolve => setTimeout(resolve, Math.min(1200, 80 * 2 ** attempt) + Math.random() * 120));
 const roomPath = code => 'rooms/' + code + '.json';
+const VERSION_MAX = 999999999999;
+const versionPrefix = code => 'room-versions/' + code + '/';
+const versionPath = (code, version) => versionPrefix(code) + String(VERSION_MAX - version).padStart(12, '0') + '.json';
 async function readRoom(code) {
   if (!/^[A-Z0-9]{5}$/.test(code)) return null;
   if (!useBlob) {
     const room = rooms.get(code);
     return room ? { room, etag: null } : null;
   }
-  const result = await blob.get(roomPath(code), { access: 'private', useCache: false });
+  // Immutable versions are ordered newest-first by reverse numeric pathname.
+  // Listing is an origin metadata operation; the object itself cannot be stale.
+  let newest = null, cursor;
+  do {
+    const page = await blob.list({ prefix: versionPrefix(code), limit: 1000, ...(cursor ? { cursor } : {}) });
+    for (const item of page.blobs) if (!newest || item.pathname < newest) newest = item.pathname;
+    cursor = page.hasMore ? page.cursor : null;
+  } while (cursor);
+  const pathname = newest || roomPath(code);
+  const result = await blob.get(pathname, { access: 'private', useCache: false });
   if (!result) return null;
-  return { room: await new Response(result.stream).json(), etag: result.blob.etag };
+  const room = await new Response(result.stream).json();
+  if (room.code !== code) throw new Error('Room code mismatch');
+  return { room, etag: result.blob.etag };
 }
 async function writeRoom(room, etag) {
   room.updated = Math.max(Date.now(), (room.updated || 0) + 1);
   room.version = (room.version || 0) + 1;
   if (!useBlob) { rooms.set(room.code, room); broadcast(room); return; }
-  await blob.put(roomPath(room.code), JSON.stringify(room), {
-    access: 'private', addRandomSuffix: false, contentType: 'application/json',
-    allowOverwrite: Boolean(etag), ...(etag ? { ifMatch: etag } : {})
-  });
+  // Only one writer can create a given next version. Never overwrite a room.
+  try {
+    await blob.put(versionPath(room.code, room.version), JSON.stringify(room), {
+      access: 'private', addRandomSuffix: false, contentType: 'application/json',
+      allowOverwrite: false
+    });
+  } catch (e) {
+    if (/already exists|overwrite|conflict|precondition/i.test(e?.message || '')) {
+      throw new Error('Room version conflict');
+    }
+    throw e;
+  }
 }
 const rooms = new Map(); // code -> room
 const clients = new Map(); // code -> Set(res)
@@ -264,7 +286,8 @@ const server = http.createServer(async (req, res) => {
       const { name } = await readBody(req);
       const n = cleanName(name);
       if (!n) return json(res, 400, { error: 'Enter your name' });
-      const code = newCode();
+      let code = newCode();
+      while (await readRoom(code)) code = newCode();
       const room = { code, hostId: null, players: [], round: 0, roundOpen: false, dealerId: null, log: [], history: [], undo: [], created: Date.now(), updated: Date.now() };
       const p = addPlayer(room, n);
       room.hostId = p.id;
