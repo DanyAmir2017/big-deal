@@ -250,9 +250,20 @@
     if (!r.ok) { const e = new Error(j.error || 'Something went wrong'); e.status = r.status; throw e; }
     return j;
   }
+  let actionPending = false;
   async function action(type, extra = {}) {
-    try { const result = await api('/' + code + '/action', { token: me.token, type, ...extra }); closeSheet(); if (result.state) onState(result.state); return true; }
-    catch (e) { toast(e.message, true); return false; }
+    if (actionPending || !code || !me) return false;
+    const targetCode = code;
+    actionPending = true;
+    try {
+      const result = await api('/' + targetCode + '/action', { token: me.token, type, ...extra });
+      if (code !== targetCode) return false;
+      closeSheet();
+      if (result.state) onState(result.state);
+      connect();
+      return true;
+    } catch (e) { toast(e.message, true); return false; }
+    finally { actionPending = false; }
   }
   const show = (id) => ['home','join','missing','table'].forEach(s => $('#'+s).classList.toggle('hidden', s !== id));
   const player = (id) => state.players.find(p => p.id === id);
@@ -263,7 +274,9 @@
   function route() {
     const m = location.pathname.match(/^\/r\/([A-Za-z0-9]{4,8})/);
     if (!m) { if (es) es.cancelled = true; code = null; show('home'); return; }
-    code = m[1].toUpperCase();
+    const nextCode = m[1].toUpperCase();
+    if (code !== nextCode) { state = null; prev = {}; closeSheet(); }
+    code = nextCode;
     try { me = JSON.parse(localStorage.getItem(key(code)) || 'null'); } catch (_) { me = null; }
     connect();
   }
@@ -281,7 +294,7 @@
         onState(next);
       } catch (e) {
         if (session.cancelled) return;
-        if (e.status === 404) {
+        if (e.status === 404 && !state && !me) {
           show('missing');
           $('#bar').classList.add('hidden');
           session.cancelled = true;
@@ -295,9 +308,14 @@
   }
 
   function onState(s) {
+    if (!s || s.code !== code) return;
+    if (state && state.code === s.code && (state.version || 0) > (s.version || 0)) return;
     if (state && state.code === s.code && state.updated > s.updated) return;
     state = s;
-    if (me && !player(me.id)) { localStorage.removeItem(key(code)); me = null; }
+    if (me && !player(me.id)) {
+      $('#conn').classList.remove('hidden');
+      return; // Never discard the saved host/player identity due to a stale response.
+    }
     if (!me) { renderJoin(); show('join'); $('#bar').classList.add('hidden'); return; }
     show('table'); $('#bar').classList.remove('hidden');
     renderTable();
@@ -308,11 +326,13 @@
   $('#createBtn').onclick = async () => {
     const name = $('#hostName').value.trim();
     if (!name) return toast('Enter your name', true);
+    if ($('#createBtn').disabled) return;
+    $('#createBtn').disabled = true;
     try {
       const r = await api('', { name });
       localStorage.setItem(key(r.code), JSON.stringify({ id: r.playerId, token: r.token }));
       history.pushState(null, '', '/r/' + r.code); route(); if (r.state) onState(r.state);
-    } catch (e) { toast(e.message, true); }
+    } catch (e) { toast(e.message, true); } finally { $('#createBtn').disabled = false; }
   };
   $('#gotoBtn').onclick = () => {
     const c = $('#joinCode').value.trim().toUpperCase();
@@ -334,13 +354,17 @@
   $('#joinBtn').onclick = async () => {
     const name = $('#playerName').value.trim();
     if (!name) return toast('Enter your name', true);
+    if ($('#joinBtn').disabled) return;
+    const targetCode = code;
+    $('#joinBtn').disabled = true;
     try {
-      const r = await api('/' + code + '/join', { name });
+      const r = await api('/' + targetCode + '/join', { name });
+      if (code !== targetCode) return;
       me = { id: r.playerId, token: r.token };
       localStorage.setItem(key(code), JSON.stringify(me));
       if (r.state) onState(r.state);
       connect();
-    } catch (e) { toast(e.message, true); }
+    } catch (e) { toast(e.message, true); } finally { $('#joinBtn').disabled = false; }
   };
   $('#playerName').onkeydown = (e) => e.key === 'Enter' && $('#joinBtn').click();
 

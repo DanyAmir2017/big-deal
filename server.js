@@ -26,7 +26,8 @@ async function readRoom(code) {
   return { room: await new Response(result.stream).json(), etag: result.blob.etag };
 }
 async function writeRoom(room, etag) {
-  room.updated = Date.now();
+  room.updated = Math.max(Date.now(), (room.updated || 0) + 1);
+  room.version = (room.version || 0) + 1;
   if (!useBlob) { rooms.set(room.code, room); broadcast(room); return; }
   await blob.put(roomPath(room.code), JSON.stringify(room), {
     access: 'private', addRandomSuffix: false, contentType: 'application/json',
@@ -69,6 +70,7 @@ const cleanName = (n) => String(n || '').replace(/\s+/g, ' ').trim().slice(0, 20
 function publicState(room) {
   return {
     code: room.code,
+    version: room.version || 0,
     hostId: room.hostId,
     round: room.round,
     roundOpen: room.roundOpen,
@@ -199,7 +201,7 @@ function act(room, me, body) {
       if (!isHost) throw 'Only the host can edit balances';
       const p = find(body.playerId);
       const amount = Math.floor(Number(body.amount));
-      if (!p || !Number.isFinite(amount) || amount < 0) throw 'Invalid amount';
+      if (!p || !Number.isSafeInteger(amount) || amount < 0) throw 'Invalid amount';
       snapshotForUndo(room);
       const before = p.money;
       p.money = amount;
