@@ -107,6 +107,7 @@ function publicState(room) {
     history: room.history,
     canUndo: room.undo.length > 0,
     pendingShowdown: room.pendingShowdown || null,
+    billionCelebration: room.billionCelebration || null,
     updated: room.updated,
   };
 }
@@ -392,7 +393,21 @@ const server = http.createServer(async (req, res) => {
         const me = room.players.find(p => p.token === body.token);
         if (!me) return json(res, 403, { error: 'You are not at this table — join first' });
         try {
+          const before = new Map(room.players.map(p => [p.id, p.money]));
           act(room, me, body);
+          if (body.type === 'reset') {
+            room.billionCelebrated = [];
+            room.billionCelebration = null;
+          } else {
+            // Once per player per game; only a real upward threshold crossing counts.
+            const celebrated = new Set(room.billionCelebrated || []);
+            const reached = room.players.filter(p => p.money >= 1000000000 && (before.get(p.id) || 0) < 1000000000 && !celebrated.has(p.id));
+            if (reached.length) {
+              reached.forEach(p => celebrated.add(p.id));
+              room.billionCelebrated = [...celebrated];
+              room.billionCelebration = { id: newId(), names: reached.map(p => p.name), at: Date.now() };
+            }
+          }
           const pending = room.pendingShowdown;
           if (pending && [...pending.winnerIds, pending.loserId].some(id => {
             const p = room.players.find(x => x.id === id);

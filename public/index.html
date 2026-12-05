@@ -130,6 +130,11 @@
   .toast.on{transform:translate(-50%,0)}
   .toast.err{background:#ffdddd;color:#7a0000}
   .conn{position:fixed;top:0;left:0;right:0;text-align:center;font-size:12px;padding:4px;background:#7a4b00;color:#fff;z-index:30}
+  .billion-party{position:fixed;inset:0;z-index:9999;pointer-events:none;overflow:hidden}
+  .billion-banner{position:absolute;top:15%;left:50%;transform:translateX(-50%);width:max-content;max-width:90%;padding:18px 24px;border:1px solid #ffe18b;border-radius:18px;background:#123c2b;color:#ffe18b;text-align:center;box-shadow:0 8px 30px #0008;font-weight:800;font-size:22px}
+  .billion-piece{position:absolute;top:-24px;width:10px;height:16px;border-radius:2px;animation:billion-fall var(--duration) var(--delay) ease-in forwards}
+  @keyframes billion-fall { to { transform:translate(var(--drift),110vh) rotate(var(--spin));opacity:.85; } }
+  @media(prefers-reduced-motion:reduce){.billion-piece{display:none}}
 </style>
 </head>
 <body>
@@ -305,6 +310,34 @@
     poll();
   }
 
+  let lastCelebration = null;
+  function checkBillionCelebration(s) {
+    const celebration = s.billionCelebration;
+    if (!celebration || celebration.id === lastCelebration) return;
+    lastCelebration = celebration.id;
+    const seenKey = 'bigdeal:celebration:' + s.code;
+    try {
+      if (localStorage.getItem(seenKey) === celebration.id) return;
+      localStorage.setItem(seenKey, celebration.id);
+    } catch (_) {}
+    if (Date.now() - celebration.at > 20000) return;
+    const party = el('div', { class: 'billion-party', role: 'status', 'aria-live': 'polite' });
+    const colors = ['#ffd76d','#ffffff','#35d497','#e98082','#7abaff','#ffb85c'];
+    for (let i = 0; i < 100; i++) {
+      const piece = el('div', { class: 'billion-piece', 'aria-hidden': 'true' });
+      piece.style.left = Math.random()*100 + '%';
+      piece.style.background = colors[i % colors.length];
+      piece.style.setProperty('--duration', (2.8 + Math.random()*1.7) + 's');
+      piece.style.setProperty('--delay', Math.random()*0.6 + 's');
+      piece.style.setProperty('--drift', (Math.random()*240-120) + 'px');
+      piece.style.setProperty('--spin', (Math.random()*1440-720) + 'deg');
+      party.append(piece);
+    }
+    party.append(el('div', { class: 'billion-banner' }, '🎉 BILLIONAIRE! 🎉', el('div', { style: 'font-size:16px;margin-top:7px' }, celebration.names.join(', ') + ' reached 1,000,000,000!')));
+    document.body.append(party);
+    setTimeout(() => party.remove(), 5500);
+  }
+
   function onState(s) {
     if (!s || s.code !== code) return;
     if (state && state.code === s.code && (state.version || 0) > (s.version || 0)) return;
@@ -317,6 +350,7 @@
     if (!me) { renderJoin(); show('join'); $('#bar').classList.add('hidden'); return; }
     show('table'); $('#bar').classList.remove('hidden');
     renderTable();
+    checkBillionCelebration(s);
     // Do not replace open sheet controls while the player is editing.
   }
 
