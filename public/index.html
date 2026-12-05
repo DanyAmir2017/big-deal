@@ -143,16 +143,15 @@
   <p style="color:var(--muted);margin:10px 0 0;font-size:15px">Live money board for your card table. Everyone joins from their phone, everyone sees every balance.</p>
 
   <div class="panel">
-    <h2>Open a table</h2>
-    <p>You'll be the host. Share the link with everyone playing.</p>
+    <h2>Open the shared table</h2>
+    <p>First player opens the game as host. Everyone else joins using this same link.</p>
     <input id="hostName" class="field" placeholder="Your name" maxlength="20" autocomplete="nickname">
     <button id="createBtn" class="btn gold">Open table</button>
   </div>
 
-  <div class="panel">
-    <h2>Join a table</h2>
-    <p>Got a room code? Enter it here.</p>
-    <input id="joinCode" class="field" placeholder="Room code" maxlength="5" style="text-transform:uppercase;letter-spacing:.2em" autocapitalize="characters">
+  <!-- Multiple-room join-code controls temporarily disabled. -->
+  <div class="panel hidden">
+    <input id="joinCode" class="field" value="BIGDL">
     <button id="gotoBtn" class="btn ghost">Continue</button>
   </div>
 
@@ -172,7 +171,7 @@
 <section id="join" class="wrap hidden">
   <div class="brand" style="margin-top:18px"><div class="chip-logo"><span>×2</span></div>Big Deal</div>
   <div class="panel">
-    <h2>Join table <span id="joinCodeLabel" class="num" style="color:var(--gold2);letter-spacing:.12em"></span></h2>
+    <h2>Join the shared table <span id="joinCodeLabel" class="num" style="color:var(--gold2);letter-spacing:.12em"></span></h2>
     <p id="joinSub">Pick a name — you'll start with 250,000.</p>
     <input id="playerName" class="field" placeholder="Your name" maxlength="20" autocomplete="nickname">
     <button id="joinBtn" class="btn gold">Take a seat</button>
@@ -226,6 +225,7 @@
   const RANKS = ['A','K','Q','J','10','9','8','7','6','5','4','3','2'];
 
   let code = null, me = null, state = null, es = null, prev = {}, tab = 'log';
+  const SINGLE_ROOM = 'BIGDL';
   const key = (c) => 'bigdeal:' + c;
 
   // ---------- utils ----------
@@ -268,16 +268,14 @@
   const show = (id) => ['home','join','missing','table'].forEach(s => $('#'+s).classList.toggle('hidden', s !== id));
   const player = (id) => state.players.find(p => p.id === id);
   const isHost = () => me && state && state.hostId === me.id;
-  const roomUrl = () => location.origin + '/r/' + code;
+  const roomUrl = () => location.origin + '/';
 
   // ---------- routing ----------
   function route() {
-    const m = location.pathname.match(/^\/r\/([A-Za-z0-9]{4,8})/);
-    if (!m) { if (es) es.cancelled = true; code = null; show('home'); return; }
-    const nextCode = m[1].toUpperCase();
-    if (code !== nextCode) { state = null; prev = {}; closeSheet(); }
-    code = nextCode;
+    // Multi-room routing disabled: all links and devices use one shared table.
+    code = SINGLE_ROOM;
     try { me = JSON.parse(localStorage.getItem(key(code)) || 'null'); } catch (_) { me = null; }
+    history.replaceState(null, '', '/');
     connect();
   }
 
@@ -294,11 +292,10 @@
         onState(next);
       } catch (e) {
         if (session.cancelled) return;
-        if (e.status === 404 && !state && !me) {
-          show('missing');
-          $('#bar').classList.add('hidden');
-          session.cancelled = true;
-          return;
+        if (e.status === 404 && !state) {
+          me = null; show('home'); $('#bar').classList.add('hidden');
+          $('#conn').classList.add('hidden');
+          setTimeout(poll, 5000); return;
         }
         $('#conn').classList.remove('hidden');
       }
@@ -331,13 +328,11 @@
     try {
       const r = await api('', { name });
       localStorage.setItem(key(r.code), JSON.stringify({ id: r.playerId, token: r.token }));
-      history.pushState(null, '', '/r/' + r.code); route(); if (r.state) onState(r.state);
+      route(); if (r.state) onState(r.state);
     } catch (e) { toast(e.message, true); } finally { $('#createBtn').disabled = false; }
   };
   $('#gotoBtn').onclick = () => {
-    const c = $('#joinCode').value.trim().toUpperCase();
-    if (c.length < 4) return toast('Enter the room code', true);
-    history.pushState(null, '', '/r/' + c); route();
+    route();
   };
   $('#hostName').onkeydown = (e) => e.key === 'Enter' && $('#createBtn').click();
   $('#joinCode').onkeydown = (e) => e.key === 'Enter' && $('#gotoBtn').click();

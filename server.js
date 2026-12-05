@@ -7,6 +7,8 @@ const crypto = require('crypto');
 
 const PORT = process.env.PORT || 3000;
 const START_MONEY = 250000;
+// Temporary single-table mode. Restore random room allocation when multi-room mode returns.
+const SINGLE_ROOM = 'BIGDL';
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'rooms.json');
 const INDEX = path.join(__dirname, 'public', 'index.html');
 
@@ -76,6 +78,7 @@ function save() {
 if (!useBlob) load();
 
 // ---------- helpers ----------
+/* Multi-room code generation disabled in single-table mode.
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 function newCode() {
   let s;
@@ -85,6 +88,7 @@ function newCode() {
   } while (rooms.has(s));
   return s;
 }
+*/
 const newId = () => crypto.randomBytes(12).toString('hex');
 const fmt = (n) => Math.round(n).toLocaleString('en-US');
 const cleanName = (n) => String(n || '').replace(/\s+/g, ' ').trim().slice(0, 20);
@@ -286,16 +290,18 @@ const server = http.createServer(async (req, res) => {
       const { name } = await readBody(req);
       const n = cleanName(name);
       if (!n) return json(res, 400, { error: 'Enter your name' });
-      let code = newCode();
-      while (await readRoom(code)) code = newCode();
+      const code = SINGLE_ROOM;
+      if (await readRoom(code)) return json(res, 409, { error: 'The table is already open. Join it instead.' });
       const room = { code, hostId: null, players: [], round: 0, roundOpen: false, dealerId: null, log: [], history: [], undo: [], created: Date.now(), updated: Date.now() };
       const p = addPlayer(room, n);
       room.hostId = p.id;
       addLog(room, 'join', `${n} opened the table`);
-      await writeRoom(room, null);
+      try { await writeRoom(room, null); } catch (e) { if (isConflict(e)) return json(res, 409, { error: 'The table is already open. Join it instead.' }); throw e; }
       return json(res, 200, { code, playerId: p.id, token: p.token, state: publicState(room) });
     }
-    const record = await readRoom(String(parts[2] || '').toUpperCase());
+    // Reject legacy room API routes; only the single shared table is active.
+    if (parts[2] !== SINGLE_ROOM) return json(res, 404, { error: 'Only the shared table is active' });
+    const record = await readRoom(SINGLE_ROOM);
     let room = record?.room;
     if (!room) return json(res, 404, { error: 'Room not found' });
 
@@ -380,10 +386,11 @@ const server = http.createServer(async (req, res) => {
 });
 
 // Drop rooms idle for 3 days
+/* Multi-room idle cleanup disabled: the single table remains available.
 if (!useBlob) setInterval(() => {
   const cutoff = Date.now() - 3 * 864e5;
   for (const [code, r] of rooms) if (r.updated < cutoff && !(clients.get(code)?.size)) rooms.delete(code);
   save();
-}, 3600e3);
+}, 3600e3); */
 
 server.listen(PORT, () => console.log(`Big Deal running on http://localhost:${PORT}`));
