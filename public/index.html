@@ -201,6 +201,7 @@
     <span class="tag">Deck <b id="deck">—</b></span>
   </div>
   <div id="players" class="players"></div>
+  <div id="pendingShowdown" class="panel hidden"></div>
 
   <div class="tabs"><button data-tab="log" class="on">Activity</button><button data-tab="hist">Rounds</button></div>
   <ul id="log" class="log"></ul>
@@ -395,6 +396,8 @@
     });
     prev = Object.fromEntries(state.players.map(p => [p.id, p.money]));
 
+    renderPendingShowdown();
+
     // log
     const log = $('#log'); log.replaceChildren();
     const items = state.log.slice().reverse();
@@ -513,6 +516,27 @@
   }
   $('#payBtn').onclick = () => paySheet();
 
+  function renderPendingShowdown() {
+    const box = $('#pendingShowdown'), p = state.pendingShowdown;
+    box.classList.toggle('hidden', !p);
+    $('#sdBtn').disabled = Boolean(p);
+    if (!p) { box.replaceChildren(); return; }
+    const ids = [...p.winnerIds, p.loserId], approved = p.approvedIds;
+    const involved = ids.includes(me.id);
+    box.replaceChildren(
+      el('h2', {}, 'Showdown approval'),
+      el('p', { class: 'sub' }, approved.length + ' / ' + ids.length + ' approved — no balances change until everyone agrees.'),
+      el('div', { class: 'preview' }, ids.map(id => {
+        const who = player(id), isLoser = id === p.loserId, before = p.balances[id];
+        return el('div', { class: 'row' },
+          el('span', {}, (who ? who.name : 'Player') + (approved.includes(id) ? ' ✓' : ' · Pending')),
+          el('span', { class: 'num ' + (isLoser ? 'down' : 'up') }, fmt(before) + ' → ' + fmt(isLoser ? Math.round(before / 4) : before * 2)));
+      })),
+      involved ? el('button', { class: 'btn gold', disabled: approved.includes(me.id), onclick: () => action('approveShowdown', { showdownId: p.id }) }, approved.includes(me.id) ? 'Approved — waiting for others' : 'Approve showdown') : null,
+      involved || isHost() || me.id === p.proposedBy ? el('button', { class: 'btn danger', onclick: () => action('rejectShowdown', { showdownId: p.id }) }, involved ? 'Reject showdown' : 'Cancel showdown') : null
+    );
+  }
+
   // Showdown
   $('#sdBtn').onclick = () => {
     const winners = new Set();
@@ -531,7 +555,7 @@
         winners.size && loser ? el('div', { class: 'preview' },
           [...winners].map(id => el('div', { class: 'row' }, el('span', {}, player(id).name), el('span', { class: 'num' }, fmt(player(id).money) + ' → ', el('span', { class: 'up' }, fmt(player(id).money * 2))))),
           el('div', { class: 'row' }, el('span', {}, player(loser).name), el('span', { class: 'num' }, fmt(player(loser).money) + ' → ', el('span', { class: 'down' }, fmt(Math.round(player(loser).money / 4)))))) : null,
-        el('button', { class: 'btn gold', disabled: !(winners.size && loser), onclick: () => action('showdown', { winnerIds: [...winners], loserId: loser }) }, 'Confirm showdown'));
+        el('button', { class: 'btn gold', disabled: !(winners.size && loser), onclick: () => action('showdown', { winnerIds: [...winners], loserId: loser }) }, 'Request approval'));
     };
     openSheet(render);
   };

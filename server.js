@@ -106,6 +106,7 @@ function publicState(room) {
     log: room.log.slice(-60),
     history: room.history,
     canUndo: room.undo.length > 0,
+    pendingShowdown: room.pendingShowdown || null,
     updated: room.updated,
   };
 }
@@ -181,20 +182,49 @@ function act(room, me, body) {
       return;
     }
     case 'showdown': {
+      if (room.pendingShowdown) throw 'A showdown is already awaiting approval';
       const ids = Array.isArray(body.winnerIds) ? [...new Set(body.winnerIds)] : [body.winnerId];
       const winners = ids.map(find);
       const l = find(body.loserId);
       if (!l || !winners.length || winners.some(w => !w || w.id === l.id))
         throw 'Pick at least one winner and exactly one loser';
+      room.pendingShowdown = {
+        id: newId(), winnerIds: ids, loserId: l.id, proposedBy: me.id,
+        approvedIds: [], balances: Object.fromEntries([...winners, l].map(p => [p.id, p.money]))
+      };
+      addLog(room, 'showdown', 'Showdown proposed: ' + winners.map(w => w.name).join(', ') + ' ×2; ' + l.name + ' ÷4 — awaiting approval', me);
+      return;
+    }
+    case 'approveShowdown':
+    case 'rejectShowdown': {
+      const pending = room.pendingShowdown;
+      if (!pending || pending.id !== body.showdownId) throw 'This showdown is no longer pending';
+      const involved = [...pending.winnerIds, pending.loserId];
+      const isParticipant = involved.includes(me.id);
+      if (body.type === 'rejectShowdown') {
+        if (!isParticipant && me.id !== pending.proposedBy && !isHost) throw 'You cannot cancel this showdown';
+        room.pendingShowdown = null;
+        addLog(room, 'showdown', 'Showdown cancelled by ' + me.name + ' — balances unchanged', me);
+        return;
+      }
+      if (!isParticipant) throw 'Only involved players can approve';
+      if (!pending.approvedIds.includes(me.id)) pending.approvedIds.push(me.id);
+      if (!involved.every(id => pending.approvedIds.includes(id))) return;
+      if (involved.some(id => !find(id) || find(id).money !== pending.balances[id])) {
+        room.pendingShowdown = null;
+        addLog(room, 'showdown', 'Showdown cancelled because a balance changed — propose it again', me);
+        return;
+      }
       snapshotForUndo(room);
-      const changes = winners.map(w => {
-        const before = w.money;
-        w.money = before * 2;
+      const changes = pending.winnerIds.map(id => {
+        const w = find(id), before = w.money;
+        w.money *= 2;
         return w.name + ' ' + fmt(before) + ' → ' + fmt(w.money);
       });
-      const lb = l.money;
+      const l = find(pending.loserId), lb = l.money;
       l.money = Math.round(lb / 4);
-      addLog(room, 'showdown', 'Showdown: ' + winners.map(w => w.name).join(', ') + ' beat ' + l.name + ' — ' + [...changes, l.name + ' ' + fmt(lb) + ' → ' + fmt(l.money)].join(', '), me);
+      room.pendingShowdown = null;
+      addLog(room, 'showdown', 'Showdown unanimously approved — ' + [...changes, l.name + ' ' + fmt(lb) + ' → ' + fmt(l.money)].join(', '), me);
       return;
     }
     case 'endRound': {
@@ -361,7 +391,18 @@ const server = http.createServer(async (req, res) => {
         room = current.room;
         const me = room.players.find(p => p.token === body.token);
         if (!me) return json(res, 403, { error: 'You are not at this table — join first' });
-        try { act(room, me, body); }
+        try {
+          act(room, me, body);
+          const pending = room.pendingShowdown;
+          if (pending && [...pending.winnerIds, pending.loserId].some(id => {
+            const p = room.players.find(x => x.id === id);
+            return !p || p.money !== pending.balances[id];
+          })) {
+            room.pendingShowdown = null;
+            addLog(room, 'showdown', 'Pending showdown cancelled because a player or balance changed', me);
+          }
+          if (body.type === 'reset') room.pendingShowdown = null;
+        }
         catch (e) { return json(res, 400, { error: String(e) }); }
         try {
           await writeRoom(room, current.etag);
