@@ -135,6 +135,8 @@
   .billion-piece{position:absolute;top:-24px;width:10px;height:16px;border-radius:2px;animation:billion-fall var(--duration) var(--delay) ease-in forwards}
   @keyframes billion-fall { to { transform:translate(var(--drift),110vh) rotate(var(--spin));opacity:.85; } }
   @media(prefers-reduced-motion:reduce){.billion-piece{display:none}}
+  .cash-flight{position:fixed;z-index:9998;pointer-events:none;display:grid;place-items:center;width:46px;height:27px;border:2px solid #b5f5c7;border-radius:6px;background:#166b43;color:#fff;font-weight:900;box-shadow:0 3px 15px #35d49788;font-size:19px}
+  .cash-sound-toggle{position:fixed;top:8px;right:8px;z-index:1000;border:1px solid #777;border-radius:20px;background:#202820;color:white;padding:7px 10px;font-size:12px}
 </style>
 </head>
 <body>
@@ -338,6 +340,75 @@
     setTimeout(() => party.remove(), 5500);
   }
 
+  let cashAudio, cashSeen = new Set(), cashReady = false;
+  let cashMuted = false;
+  try { cashMuted = localStorage.getItem('bigdeal:cash-muted') === '1'; } catch (_) {}
+  const cashToggle = el('button', {class:'cash-sound-toggle', type:'button', 'aria-label':'Toggle transfer sound'}, cashMuted ? 'Sound off' : 'Sound on');
+  document.body.append(cashToggle);
+  function unlockCashAudio() {
+    if (cashMuted) return;
+    try {
+      const Audio = window.AudioContext || window.webkitAudioContext;
+      if (!Audio) return;
+      cashAudio ||= new Audio();
+      if (cashAudio.state === 'suspended') cashAudio.resume().catch(()=>{});
+    } catch (_) {}
+  }
+  document.addEventListener('pointerdown', unlockCashAudio, {passive:true});
+  document.addEventListener('keydown', unlockCashAudio);
+  cashToggle.onclick = () => {
+    cashMuted = !cashMuted;
+    cashToggle.textContent = cashMuted ? 'Sound off' : 'Sound on';
+    try { localStorage.setItem('bigdeal:cash-muted', cashMuted ? '1' : '0'); } catch (_) {}
+    unlockCashAudio();
+  };
+  function playCashSound() {
+    if (cashMuted || !cashAudio || cashAudio.state !== 'running') return;
+    try {
+      const t = cashAudio.currentTime;
+      [660,880,1320].forEach((f,i)=>{
+        const o=cashAudio.createOscillator(), g=cashAudio.createGain();
+        o.type='triangle'; o.frequency.value=f; o.connect(g); g.connect(cashAudio.destination);
+        const at=t+i*.075;
+        g.gain.setValueAtTime(.001,at); g.gain.exponentialRampToValueAtTime(.075,at+.012);
+        g.gain.exponentialRampToValueAtTime(.001,at+.19); o.start(at); o.stop(at+.2);
+      });
+    } catch (_) {}
+  }
+  function flyCash(transfer) {
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const cards = [...document.querySelectorAll('#players [data-player-id]')];
+    const from=cards.find(c=>c.dataset.playerId===transfer.fromId);
+    const to=cards.find(c=>c.dataset.playerId===transfer.toId);
+    if (!from || !to) return;
+    const center = c => {const r=c.getBoundingClientRect();return [Math.max(25,Math.min(innerWidth-25,r.left+r.width/2)),Math.max(25,Math.min(innerHeight-25,r.top+r.height/2))];};
+    const [x,y]=center(from), [u,v]=center(to);
+    for(let i=0;i<5;i++){
+      const note=el('div',{class:'cash-flight','aria-hidden':'true'},'💵');
+      note.style.left=(x-23)+'px';note.style.top=(y-13)+'px';
+      document.body.append(note);
+      if (!note.animate) {note.remove();continue;}
+      const a=note.animate([
+        {transform:'translate(0,0) scale(.55)',opacity:0},
+        {transform:'translate('+((u-x)*.45+(i-2)*12)+'px,'+((v-y)*.45-45)+'px) rotate('+((i-2)*12)+'deg) scale(1.1)',opacity:1,offset:.45},
+        {transform:'translate('+(u-x)+'px,'+(v-y)+'px) scale(.5)',opacity:0}
+      ],{duration:720,delay:i*65,easing:'ease-in-out',fill:'both'});
+      a.onfinish=()=>note.remove();a.oncancel=()=>note.remove();setTimeout(()=>note.remove(),1400);
+    }
+  }
+  function checkCashTransfers(s) {
+    const events=(s.log||[]).filter(l=>l.kind==='pay' && l.transfer);
+    if (!cashReady) { events.forEach(l=>cashSeen.add(l.transfer.id));cashReady=true;return; }
+    for(const l of events){
+      if(cashSeen.has(l.transfer.id))continue;
+      cashSeen.add(l.transfer.id);
+      if(Date.now()-l.t>20000)continue;
+      flyCash(l.transfer);
+      if(me && (me.id===l.transfer.fromId || me.id===l.transfer.toId))playCashSound();
+    }
+    if(cashSeen.size>300)cashSeen=new Set(events.map(l=>l.transfer.id));
+  }
+
   function onState(s) {
     if (!s || s.code !== code) return;
     if (state && state.code === s.code && (state.version || 0) > (s.version || 0)) return;
@@ -351,6 +422,7 @@
     show('table'); $('#bar').classList.remove('hidden');
     renderTable();
     checkBillionCelebration(s);
+    checkCashTransfers(s);
     // Do not replace open sheet controls while the player is editing.
   }
 
@@ -411,7 +483,7 @@
     const box = $('#players'); box.replaceChildren();
     state.players.forEach((p, i) => {
       const card = el('div', { class: 'p' + (p.id === me.id ? ' me' : '') + (p.id === state.dealerId ? ' isdealer' : '') + (n % 2 && i === n - 1 && n > 1 ? ' single' : ''),
-        onclick: () => playerSheet(p.id) },
+        'data-player-id': p.id, onclick: () => playerSheet(p.id) },
         p.money === max && n > 1 && state.players.filter(x => x.money === max).length === 1 ? el('span', { class: 'crown' }, '👑') : null,
         el('div', { class: 'name' }, p.name),
         el('div', { class: 'money num' }, fmt(p.money)),
