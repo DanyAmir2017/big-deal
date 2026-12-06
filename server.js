@@ -180,6 +180,7 @@ function act(room, me, body) {
       me.money -= amount;
       to.money += amount;
       addLog(room, 'pay', `${me.name} paid ${to.name} ${fmt(amount)}`, me);
+      Object.assign(room.log[room.log.length - 1], { transfer: { id: newId(), fromId: me.id, toId: to.id, amount } });
       return;
     }
     case 'showdown': {
